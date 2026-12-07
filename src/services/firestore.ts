@@ -126,8 +126,7 @@ export async function shouldBlockPhoneForNewListing(
 ): Promise<PhoneBlockDecision> {
   const db = getDb();
 
-  const relationships = await Promise.all([db.collection("crmPersons").get(), db.collection("crmCompanies").get()]);
-  if (relationships.some(snapshot => snapshot.docs.some(d => relationshipPhoneMatches(d.data(), phone)))) return { block: true, reason: "duplicate_firestore" };
+  if (await relationshipPhoneExists(db, phone)) return { block: true, reason: "duplicate_firestore" };
 
   // Read both legacy scraper contacts and the CRM's canonical phone document.
   const [canonical, legacy, oppSnap] = await Promise.all([
@@ -239,9 +238,7 @@ export async function createOpportunity(lead: QualifiedLead): Promise<string | n
   const docRef = db.collection("opportunities").doc();
   return db.runTransaction(async tx => {
     const contact = await tx.get(contactRef);
-    const people = await tx.get(db.collection("crmPersons"));
-    const companies = await tx.get(db.collection("crmCompanies"));
-    if ([...people.docs, ...companies.docs].some(d => relationshipPhoneMatches(d.data(), phone))) return null;
+    if (await relationshipPhoneExists(db, phone, tx)) return null;
     const existing = contact.data();
     if (existing?.timesCalled > 0 || existing?.timesTexted > 0 || existing?.lastCalledAt || existing?.lastTextedAt || existing?.doNotContact === true || existing?.existsInNotion === true) return null;
     if (existing?.activeOpportunityId) {
@@ -367,7 +364,50 @@ export async function createWebsiteDetectedOpportunity(
   return docId;
 }
 
-function relationshipPhoneMatches(data: Record<string, unknown>, phone: string): boolean {
-  const key = (value: string) => value.replace(/\D/g, '').replace(/^1(?=\d{10}$)/, '');
-  return [data.phone, data.normalizedPhone].some(value => typeof value === "string" && key(value) === key(phone));
+// Old CRM records allow arbitrary punctuation in either phone field. Use their
+// existing sorted indexes so those records and concurrent edits need no migration.
+async function relationshipPhoneExists(
+  db: FirebaseFirestore.Firestore,
+  phone: string,
+  tx?: FirebaseFirestore.Transaction,
+): Promise<boolean> {
+  const national = phone.replace(/\D/g, "").replace(/^1(?=\d{10}$)/, "");
+  const candidates = national.length === 10 ? [national, "1" + national] : [national];
+
+  for (const collection of ["crmPersons", "crmCompanies"]) {
+    for (const field of ["normalizedPhone", "phone"]) {
+      const index = db.collection(collection).orderBy(field).select(field).limit(1);
+      let query = index.startAt("");
+      while (true) {
+        const page = tx ? await tx.get(query) : await query.get();
+        const value: unknown = page.docs[0]?.get(field);
+        if (typeof value !== "string") break;
+
+        const next = nextPhoneCursor(value, candidates);
+        if (next === null) return true;
+        query = next === value ? index.startAfter(value) : index.startAt(next);
+      }
+    }
+  }
+  return false;
+}
+
+// Return null on a match. Otherwise skip every index entry whose raw prefix
+// already contains an impossible digit. ASCII digits are adjacent in the index:
+// ':' is the first character after '9'. Separators are always preserved.
+function nextPhoneCursor(value: string, candidates: string[]): string | null {
+  let possible = candidates;
+  let position = 0;
+  for (let i = 0; i < value.length; i++) {
+    const digit = value[i];
+    if (digit < "0" || digit > "9") continue;
+    const matching = possible.filter(number => number[position] === digit);
+    if (!matching.length) {
+      const larger = possible.map(number => number[position]).filter(d => d > digit).sort();
+      return value.slice(0, i) + (larger[0] ?? ":");
+    }
+    possible = matching;
+    position++;
+  }
+  return possible.some(number => number.length === position) ? null : value;
 }
